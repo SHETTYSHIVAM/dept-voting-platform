@@ -1,21 +1,18 @@
 // app/api/elections/route.ts
 // Returns all non-draft elections visible to authenticated voters
 import { NextRequest, NextResponse } from "next/server";
-import { db, admin } from "@/lib/firebase/firebase-admin";
+import { db } from "@/lib/firebase/firebase-admin";
+import {
+  ApiSecurityError,
+  consumeRateLimit,
+  requireVoter,
+} from "@/lib/api-security";
 
 export async function GET(req: NextRequest) {
   try {
-    // Verify Firebase auth token
-    const token = req.headers.get("authorization")?.split("Bearer ")[1];
-    if (!token) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
-
-    const decoded = await admin.auth().verifyIdToken(token);
-
-    // User must exist and have approved status
-    const userSnap = await db.collection("users").doc(decoded.uid).get();
-    if (!userSnap.exists) {
-      return NextResponse.json({ error: "User not found" }, { status: 404 });
-    }
+    const voter = await requireVoter(req);
+    await consumeRateLimit(voter.uid, "election-discovery", 30, 60_000);
+    const userSnap = await db.collection("users").doc(voter.uid).get();
 
     // Fetch all elections that are not drafts (voter-visible) and not soft-deleted
     const snap = await db
@@ -35,15 +32,28 @@ export async function GET(req: NextRequest) {
         votingStartsAt: d.votingStartsAt?.toDate().toISOString() ?? null,
         votingEndsAt: d.votingEndsAt?.toDate().toISOString() ?? null,
         resultsPublished: d.resultsPublished ?? false,
-        // NOTE: hasVoted is merged client-side from Firestore user doc
-        // to avoid exposing voting status across users
+        hasVoted: userSnap.data()?.hasVoted?.[doc.id] === true,
+        eligibleAdmissionYears: d.eligibleAdmissionYears ?? [],
       };
-    });
-
+    }).filter((election) =>
+      Array.isArray(election.eligibleAdmissionYears) &&
+      election.eligibleAdmissionYears.includes(voter.admissionYear)
+    ).map((election) => ({
+      id: election.id,
+      title: election.title,
+      status: election.status,
+      votingStartsAt: election.votingStartsAt,
+      votingEndsAt: election.votingEndsAt,
+      resultsPublished: election.resultsPublished,
+      hasVoted: election.hasVoted,
+    }));
 
     return NextResponse.json({ elections });
-  } catch (e: any) {
-    console.error("[GET /api/elections]", e);
+  } catch (error) {
+    if (error instanceof ApiSecurityError) {
+      return NextResponse.json({ error: error.message }, { status: error.status });
+    }
+    console.error("[GET /api/elections]", error);
     return NextResponse.json({ error: "Internal server error" }, { status: 500 });
   }
 }

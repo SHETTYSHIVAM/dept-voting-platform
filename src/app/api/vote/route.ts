@@ -1,145 +1,176 @@
 import { NextRequest, NextResponse } from "next/server";
-import { db, admin } from "@/lib/firebase/firebase-admin";
+import {
+  ApiSecurityError,
+  assertElectionOpen,
+  consumeRateLimit,
+  recordSecurityAuditEvent,
+  requireElectionEligibility,
+  requireVoter,
+} from "@/lib/api-security";
 import { verifyCSRFToken } from "@/lib/csrf";
+import { db, admin } from "@/lib/firebase/firebase-admin";
 
-const ERROR_MAP: Record<string, [string, number]> = {
-  ALREADY_VOTED:             ["You have already voted.",        400],
-  ELECTION_NOT_FOUND:        ["Election not found.",            404],
-  ELECTION_NOT_ACTIVE:       ["Voting is not currently open.",  403],
-  VOTING_NOT_STARTED:        ["Voting has not started yet.",    403],
-  VOTING_ENDED:              ["Voting period has ended.",       403],
-  INVALID_CANDIDATE:         ["Invalid candidate selection.",   400],
-  INVALID_POSITION:          ["Invalid position in ballot.",    400],
-  INCOMPLETE_BALLOT:         ["Please vote for all positions.", 400],
-  USER_NOT_FOUND:            ["User account not found.",        404],
-  EMPTY_VOTE:                ["No votes submitted.",            400],
-  MISSING_ADMISSION_YEAR:    ["Admission year missing.",        400],
-  NOT_ELIGIBLE_VOTER:        ["You are not eligible to vote.",  403],
+type VoteErrorCode =
+  | "ALREADY_VOTED"
+  | "ELECTION_NOT_FOUND"
+  | "INVALID_CANDIDATE"
+  | "INVALID_POSITION"
+  | "INCOMPLETE_BALLOT"
+  | "USER_NOT_FOUND";
+
+const VOTE_ERRORS: Record<VoteErrorCode, [string, number]> = {
+  ALREADY_VOTED: ["You have already voted.", 409],
+  ELECTION_NOT_FOUND: ["Election not found.", 404],
+  INVALID_CANDIDATE: ["Invalid candidate selection.", 400],
+  INVALID_POSITION: ["Invalid position in ballot.", 400],
+  INCOMPLETE_BALLOT: ["Please vote for all positions.", 400],
+  USER_NOT_FOUND: ["User account not found.", 404],
 };
+
+class VoteError extends Error {
+  constructor(public readonly code: VoteErrorCode) {
+    super(code);
+  }
+}
+
+function isDocumentId(value: unknown): value is string {
+  return (
+    typeof value === "string" &&
+    value.length > 0 &&
+    value.length <= 1500 &&
+    !value.includes("/") &&
+    value !== "." &&
+    value !== ".."
+  );
+}
 
 export async function POST(req: NextRequest) {
   try {
-    // ── 1. CSRF ──────────────────────────────────────────────────────────────
-    const csrfHeader = req.headers.get("x-csrf-token");
-    const csrfCookie = req.cookies.get("csrfToken")?.value;
-    if (!verifyCSRFToken(csrfCookie, csrfHeader ?? undefined)) {
-      return NextResponse.json({ error: "Invalid CSRF token" }, { status: 403 });
+    const origin = req.headers.get("origin");
+    let isSameOrigin = false;
+    if (origin) {
+      try {
+        isSameOrigin = new URL(origin).origin === req.nextUrl.origin;
+      } catch {
+        isSameOrigin = false;
+      }
+    }
+    if (!isSameOrigin) {
+      return NextResponse.json({ error: "Unexpected request origin" }, { status: 403 });
     }
 
-    // ── 2. Auth ──────────────────────────────────────────────────────────────
-    const idToken = req.headers.get("authorization")?.split("Bearer ")[1];
-    if (!idToken) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+    const voter = await requireVoter(req);
+    const csrfCookie = req.cookies.get("csrfToken")?.value;
+    const csrfHeader = req.headers.get("x-csrf-token") ?? undefined;
+    if (!(await verifyCSRFToken(voter.uid, csrfCookie, csrfHeader))) {
+      return NextResponse.json({ error: "Invalid or expired CSRF token" }, { status: 403 });
+    }
 
-    const decodedToken = await admin.auth().verifyIdToken(idToken);
-    const uid = decodedToken.uid;
+    const body: unknown = await req.json();
+    if (
+      !body ||
+      typeof body !== "object" ||
+      Array.isArray(body) ||
+      !isDocumentId((body as Record<string, unknown>).electionId) ||
+      !(body as Record<string, unknown>).votes ||
+      typeof (body as Record<string, unknown>).votes !== "object" ||
+      Array.isArray((body as Record<string, unknown>).votes)
+    ) {
+      return NextResponse.json({ error: "Invalid ballot request" }, { status: 400 });
+    }
 
-    // ── 3. Parse body ────────────────────────────────────────────────────────
-    // votes shape: Record<positionId, candidateId>
-    const { electionId, votes } = await req.json();
-    const voteEntries = Object.entries(votes ?? {}) as [string, string][];
-    if (!electionId || voteEntries.length === 0) throw new Error("EMPTY_VOTE");
+    const { electionId, votes } = body as {
+      electionId: string;
+      votes: Record<string, unknown>;
+    };
+    const voteEntries = Object.entries(votes);
+    if (
+      voteEntries.length === 0 ||
+      voteEntries.length > 64 ||
+      voteEntries.some(
+        ([positionId, candidateId]) =>
+          !isDocumentId(positionId) || !isDocumentId(candidateId),
+      )
+    ) {
+      return NextResponse.json({ error: "Invalid ballot request" }, { status: 400 });
+    }
 
-    // ── 4. Transaction ───────────────────────────────────────────────────────
+    await consumeRateLimit(voter.uid, "vote-submit", 5, 15 * 60_000);
+    await recordSecurityAuditEvent("vote_submission_attempt");
+
     await db.runTransaction(async (transaction) => {
-
-      const voteLockRef = db.collection("voteLocks").doc(`${uid}_${electionId}`);
+      const voteLockRef = db.collection("voteLocks").doc(`${voter.uid}_${electionId}`);
       const electionRef = db.collection("elections").doc(electionId);
-      const userRef     = db.collection("users").doc(uid);
-
-      // Fetch contested positions outside transaction reads (no writes, safe pre-check)
-      const positionsSnap = await db
-        .collection("elections").doc(electionId)
-        .collection("positions").get();
-
-      const candidateCounts = await Promise.all(
-        positionsSnap.docs.map(async (posDoc) => {
-          const candidatesSnap = await db
-            .collection("elections").doc(electionId)
-            .collection("positions").doc(posDoc.id)
-            .collection("candidates").get();
-          return { id: posDoc.id, count: candidatesSnap.size };
-        })
-      );
-
-      const contestedPositionIds = new Set(
-        candidateCounts.filter((p) => p.count > 1).map((p) => p.id)
-      );
-
-      // ── READ PHASE (ALL READS FIRST) ──────────────────────────────────────
-
+      const userRef = db.collection("users").doc(voter.uid);
       const [lockSnap, electionSnap, userSnap] = await Promise.all([
         transaction.get(voteLockRef),
         transaction.get(electionRef),
         transaction.get(userRef),
       ]);
 
-      if (!userSnap.exists)     throw new Error("USER_NOT_FOUND");
-      if (lockSnap.exists)      throw new Error("ALREADY_VOTED");
-      if (!electionSnap.exists) throw new Error("ELECTION_NOT_FOUND");
+      if (!userSnap.exists) throw new VoteError("USER_NOT_FOUND");
+      if (lockSnap.exists || userSnap.data()?.hasVoted?.[electionId] === true) {
+        throw new VoteError("ALREADY_VOTED");
+      }
+      if (!electionSnap.exists) throw new VoteError("ELECTION_NOT_FOUND");
 
       const election = electionSnap.data()!;
-      if (election.isDeleted)   throw new Error("ELECTION_NOT_FOUND");
+      if (election.isDeleted) throw new VoteError("ELECTION_NOT_FOUND");
+      requireElectionEligibility(election, voter);
+      assertElectionOpen(election, admin.firestore.Timestamp.now());
 
-      const user = userSnap.data()!;
-      const now  = admin.firestore.Timestamp.now();
+      const positionsRef = electionRef.collection("positions");
+      const positionsSnap = await transaction.get(positionsRef);
+      const candidateSnapshots = await Promise.all(
+        positionsSnap.docs.map((positionDoc) =>
+          transaction.get(positionDoc.ref.collection("candidates")),
+        ),
+      );
+      const contestedPositionIds = new Set(
+        candidateSnapshots.flatMap((snapshot, index) =>
+          snapshot.size > 1 ? [positionsSnap.docs[index].id] : [],
+        ),
+      );
 
-      const eligibleYears: number[] = election.eligibleAdmissionYears ?? [];
-      if (eligibleYears.length > 0) {
-        const userAdmissionYear = user.admissionYear as number | undefined;
-        if (userAdmissionYear == null) throw new Error("MISSING_ADMISSION_YEAR");
-        if (!eligibleYears.includes(userAdmissionYear)) throw new Error("NOT_ELIGIBLE_VOTER");
-      }
-
-      if (election.status !== "active")  throw new Error("ELECTION_NOT_ACTIVE");
-      if (now < election.votingStartsAt) throw new Error("VOTING_NOT_STARTED");
-      if (now > election.votingEndsAt)   throw new Error("VOTING_ENDED");
-
-      // ── Ballot validation ─────────────────────────────────────────────────
-      const submittedPositionIds = new Set(voteEntries.map(([positionId]) => positionId));
-
+      const submittedPositionIds = new Set(voteEntries.map(([id]) => id));
       for (const positionId of submittedPositionIds) {
-        if (!contestedPositionIds.has(positionId)) throw new Error("INVALID_POSITION");
+        if (!contestedPositionIds.has(positionId)) {
+          throw new VoteError("INVALID_POSITION");
+        }
       }
       if (submittedPositionIds.size !== contestedPositionIds.size) {
-        throw new Error("INCOMPLETE_BALLOT");
+        throw new VoteError("INCOMPLETE_BALLOT");
       }
 
-      // Collect ALL candidate refs, then read them before any writes
-      const candidateRefs = voteEntries.map(([positionId, candidateId]) =>
-        db.collection("elections").doc(electionId)
-          .collection("positions").doc(positionId)
-          .collection("candidates").doc(candidateId)
-      );
-
-      const candidateSnaps = await Promise.all(
-        candidateRefs.map((ref) => transaction.get(ref))
-      );
-
-      candidateSnaps.forEach((snap) => {
-        if (!snap.exists) throw new Error("INVALID_CANDIDATE");
+      const selectedCandidates = voteEntries.map(([positionId, candidateId]) => {
+        const positionIndex = positionsSnap.docs.findIndex(
+          (positionDoc) => positionDoc.id === positionId,
+        );
+        const candidateSnapshot = candidateSnapshots[positionIndex];
+        const candidateDoc = candidateSnapshot?.docs.find(
+          (candidate) => candidate.id === candidateId,
+        );
+        if (!candidateDoc) throw new VoteError("INVALID_CANDIDATE");
+        return { positionId, candidateId, candidateRef: candidateDoc.ref };
       });
 
-      // ── WRITE PHASE (ONLY WRITES BELOW) ───────────────────────────────────
-
       transaction.set(voteLockRef, {
-        uid,
+        uid: voter.uid,
         electionId,
         timestamp: admin.firestore.FieldValue.serverTimestamp(),
       });
 
-      // Anonymous receipts — positionId + candidateId both stored
-      voteEntries.forEach(([positionId, candidateId]) => {
+      selectedCandidates.forEach(({ positionId, candidateId }) => {
         transaction.set(db.collection("voteReceipts").doc(), {
           electionId,
-          positionId,   // ✅ was: postKey (renamed for consistency)
-          candidateId,  // ✅ was: missing entirely
+          positionId,
+          candidateId,
           timestamp: admin.firestore.FieldValue.serverTimestamp(),
         });
       });
 
-      // Tally increments
-      candidateRefs.forEach((ref) => {
-        transaction.update(ref, {
+      selectedCandidates.forEach(({ candidateRef }) => {
+        transaction.update(candidateRef, {
           voteCount: admin.firestore.FieldValue.increment(1),
         });
       });
@@ -151,10 +182,15 @@ export async function POST(req: NextRequest) {
     });
 
     return NextResponse.json({ success: true });
-
-  } catch (error: any) {
-    const [message, status] = ERROR_MAP[error.message] ?? ["Internal Server Error", 500];
-    if (status === 500) console.error("[vote] Unhandled error:", error);
-    return NextResponse.json({ error: message }, { status });
+  } catch (error) {
+    if (error instanceof VoteError) {
+      const [message, status] = VOTE_ERRORS[error.code];
+      return NextResponse.json({ error: message }, { status });
+    }
+    if (error instanceof ApiSecurityError) {
+      return NextResponse.json({ error: error.message }, { status: error.status });
+    }
+    console.error("[POST /api/vote]", error);
+    return NextResponse.json({ error: "Internal server error" }, { status: 500 });
   }
 }

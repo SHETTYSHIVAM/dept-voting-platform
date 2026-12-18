@@ -120,15 +120,12 @@ export function UnifiedElectionPage() {
       const data = await res.json();
       if (!res.ok) throw new Error(data.error);
 
-      const snap = await getDoc(doc(db, "users", user.uid));
-      const votedMap = snap.data()?.hasVoted ?? {};
-
       setElections(
         data.elections
           .filter((e: any) => !e.isDeleted) // hide deleted for users
           .map((e: ElectionSummary) => ({
             ...e,
-            hasVoted: !!votedMap[e.id],
+            hasVoted: e.hasVoted,
           })),
       );
     } catch {
@@ -247,6 +244,18 @@ const handleGoogleLogin = async () => {
 
     await setDoc(doc(db, "users", u.uid), details, { merge: true });
 
+    try {
+      const auditResponse = await fetch("/api/auth/audit", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${await u.getIdToken()}` },
+      });
+      if (!auditResponse.ok) {
+        console.error("Unable to record login audit event", auditResponse.status);
+      }
+    } catch {
+      console.error("Login audit endpoint is unavailable");
+    }
+
   } catch (e: any) {
     toast.error(e.message);
   }
@@ -269,13 +278,16 @@ const handleGoogleLogin = async () => {
         fetch(`/api/ballot?electionId=${el.id}`, {
           headers: { Authorization: `Bearer ${token}` },
         }),
-        fetch("/api/auth/csrf"),
+        fetch("/api/auth/csrf", {
+          headers: { Authorization: `Bearer ${token}` },
+        }),
       ]);
 
       const ballot = await ballotRes.json();
       const csrf = await csrfRes.json();
 
       if (!ballotRes.ok) throw new Error(ballot.error);
+      if (!csrfRes.ok) throw new Error(csrf.error);
 
       setRoles(ballot.roles);
       setCsrfToken(csrf.csrfToken);

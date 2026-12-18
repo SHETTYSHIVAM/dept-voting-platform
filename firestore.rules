@@ -1,0 +1,67 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function isAdmin() {
+      return isAuthenticated() && request.auth.token.admin == true;
+    }
+
+    function isSodeEmail() {
+      return isAuthenticated() &&
+        request.auth.token.email.matches('.*@sode-edu\\.in$');
+    }
+
+    match /users/{userId} {
+      allow read: if isAuthenticated() &&
+        (request.auth.uid == userId || isAdmin());
+      allow create: if isAuthenticated() &&
+        request.auth.uid == userId &&
+        isSodeEmail() &&
+        !("role" in request.resource.data);
+      allow update: if isAuthenticated() &&
+        request.auth.uid == userId &&
+        !("role" in request.resource.data) &&
+        (!("role" in resource.data) ||
+          request.resource.data.role == resource.data.role);
+      allow write: if isAdmin();
+    }
+
+    match /elections/{electionId} {
+      allow read: if isAuthenticated() && isSodeEmail();
+      allow write: if isAdmin();
+
+      match /positions/{positionId} {
+        allow read: if isAuthenticated() && isSodeEmail();
+        allow write: if isAdmin();
+
+        match /candidates/{candidateId} {
+          allow read: if isAuthenticated() && isSodeEmail();
+          allow write: if isAdmin();
+        }
+      }
+    }
+
+    match /votes/{voteId} {
+      allow create: if isAuthenticated() && isSodeEmail();
+      allow read: if isAdmin();
+      allow update, delete: if false;
+    }
+
+    match /votedReceipts/{receiptId} {
+      allow read: if isAuthenticated() &&
+        receiptId == request.auth.uid + '_' + resource.data.electionId;
+      allow create: if isAuthenticated() &&
+        isSodeEmail() &&
+        request.resource.data.uid == request.auth.uid;
+      allow update, delete: if false;
+    }
+
+    match /results/{electionId} {
+      allow read: if isAuthenticated() && isSodeEmail();
+      allow write: if isAdmin();
+    }
+  }
+}

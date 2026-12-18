@@ -1,32 +1,18 @@
 import { NextRequest, NextResponse } from "next/server";
-import { admin, db } from "@/lib/firebase/firebase-admin";
+import { admin } from "@/lib/firebase/firebase-admin";
 
 export async function GET(req: NextRequest) {
+  const token = req.headers.get("authorization")?.match(/^Bearer\s+(.+)$/i)?.[1];
+  if (!token) return NextResponse.json({ isAdmin: false }, { status: 401 });
+
   try {
-    const token = req.headers.get("authorization")?.split("Bearer ")[1];
-
-    if (!token) {
-      return NextResponse.json({ isAdmin: false }, { status: 401 });
-    }
-
-    const decoded = await admin.auth().verifyIdToken(token);
-
-    const ADMIN_EMAIL = process.env.ADMIN_EMAIL;
-
-    // Get role from Firestore
-    const userDoc = await db.collection("users").doc(decoded.uid).get();
-    const role = userDoc.data()?.role;
-
-    const isAdmin =
-      decoded.email === ADMIN_EMAIL &&
-      role === "admin";
-
+    const decoded = await admin.auth().verifyIdToken(token, true);
+    const isAdmin = decoded.admin === true;
     return NextResponse.json({
       isAdmin,
-      role: role ?? "user",
+      role: isAdmin ? "admin" : "user",
     });
-
-  } catch (error) {
+  } catch {
     return NextResponse.json({ isAdmin: false }, { status: 401 });
   }
 }

@@ -1,28 +1,26 @@
 import { NextRequest } from "next/server";
-import { db, admin } from "./firebase/firebase-admin";
+import { verifyAdmin } from "./firebase/firebase-admin";
+import {
+  ApiSecurityError,
+  consumeRateLimit,
+  recordSecurityAuditEvent,
+} from "./api-security";
+
 
 export async function requireAdmin(req: NextRequest) {
-  const token = req.headers.get("authorization")?.split("Bearer ")[1];
-  if (!token) throw Object.assign(new Error("Unauthorized"), { status: 401 });
-  const decoded = await admin.auth().verifyIdToken(token);
-  const snap = await db.collection("users").doc(decoded.uid).get();
-  console.log(snap.data());
-  if (!snap.exists || snap.data()?.role !== "admin") {
-    throw Object.assign(new Error("Forbidden"), { status: 403 });
+  const token = req.headers.get("authorization")?.match(/^Bearer\s+(.+)$/i)?.[1];
+  if (!token) throw new ApiSecurityError("Unauthorized", 401);
+
+  const decoded = await verifyAdmin(token);
+  if (!decoded) throw new ApiSecurityError("Forbidden", 403);
+
+  if (!["GET", "HEAD", "OPTIONS"].includes(req.method.toUpperCase())) {
+    await consumeRateLimit(decoded.uid, "admin-mutation", 30, 60_000);
+    await recordSecurityAuditEvent(`admin_mutation:${req.method.toUpperCase()}`, decoded.uid);
   }
   return decoded;
 }
 
 export async function isAdmin(token: string) {
-  try {
-    const decoded = await admin.auth().verifyIdToken(token);
-
-    const userDoc = await db.collection("users").doc(decoded.uid).get();
-
-    if (!userDoc.exists) return false;
-
-    return userDoc.data()?.role === "admin";
-  } catch (err) {
-    return false;
-  }
+  return Boolean(await verifyAdmin(token));
 }

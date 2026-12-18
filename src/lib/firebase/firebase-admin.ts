@@ -18,9 +18,13 @@ interface AnonymousVote {
   timestamp: admin.firestore.FieldValue;
 }
 
-const serviceAccount = JSON.parse(
-  process.env.FIREBASE_SERVICE_KEY as string
-)
+const serviceKey = process.env.FIREBASE_SERVICE_KEY;
+
+if (!serviceKey) {
+  throw new Error("FIREBASE_SERVICE_KEY is missing");
+}
+
+const serviceAccount = JSON.parse(serviceKey);
 
 // Initialize Admin SDK
 if (!admin.apps.length) {
@@ -116,13 +120,12 @@ export const castVote = onCall(async (request: CallableRequest<VoteData>) => {
 
 export async function verifyAdmin(idToken: string) {
   try {
-    const decodedToken = await admin.auth().verifyIdToken(idToken);
-    // We will check for a custom 'admin' claim
+    const decodedToken = await admin.auth().verifyIdToken(idToken, true);
     if (decodedToken.admin === true) {
       return decodedToken;
     }
-    throw new Error("Forbidden: Admin access required");
-  } catch (error) {
+    return null;
+  } catch {
     return null;
   }
 }

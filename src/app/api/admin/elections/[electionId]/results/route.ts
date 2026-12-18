@@ -1,4 +1,4 @@
-import { db, admin } from "@/lib/firebase/firebase-admin";
+import { db, verifyAdmin } from "@/lib/firebase/firebase-admin";
 import { NextRequest, NextResponse } from "next/server";
 
 
@@ -16,15 +16,8 @@ export async function GET(req: NextRequest, context: { params: Promise<{ electio
 
     // Admin can see results when closed; public only after published
     const authHeader = req.headers.get("authorization");
-    let isAdmin = false;
-    if (authHeader) {
-      try {
-        const token   = authHeader.split("Bearer ")[1];
-        const decoded = await admin.auth().verifyIdToken(token);
-        const snap    = await db.collection("users").doc(decoded.uid).get();
-        isAdmin = snap.data()?.role === "admin";
-      } catch {}
-    }
+    const token = authHeader?.match(/^Bearer\s+(.+)$/i)?.[1];
+    const isAdmin = token ? Boolean(await verifyAdmin(token)) : false;
 
     if (!isAdmin && status !== "results_published") {
       return NextResponse.json({ error: "Results not yet published" }, { status: 403 });

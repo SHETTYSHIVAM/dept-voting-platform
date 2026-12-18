@@ -35,6 +35,7 @@ yarn-error.log*
 
 serviceAccount.json
 scripts/
+SECURITY-REVIEW.md
 
 # vercel
 .vercel

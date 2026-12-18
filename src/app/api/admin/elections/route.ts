@@ -47,7 +47,7 @@ export async function GET(req: NextRequest) {
 export async function POST(req: NextRequest) {
   try {
     await requireAdmin(req);
-    const { title, votingStartsAt, votingEndsAt, eligibleAdmissionYears } = await req.json();
+    const { title, votingStartsAt, votingEndsAt, eligibleAdmissionYears, selectedPositions } = await req.json();
 
     if (!title || !votingStartsAt || !votingEndsAt) {
       return NextResponse.json({ error: "title, votingStartsAt, votingEndsAt are required" }, { status: 400 });
